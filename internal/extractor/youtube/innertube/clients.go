@@ -40,6 +40,20 @@ var visionOSClient = innertubeClient{
 	osVersion:   "26.5.23O471",
 }
 
+// androidClient is the made-for-kids fallback. VISIONOS and ANDROID_VR refuse
+// those videos. Android 20.10.38 still returns direct adaptive URLs that
+// download without a GVS PO token; 21.x returns a single URL and needs one.
+// Pin this version until a newer JS-less client serves kids streams.
+var androidClient = innertubeClient{
+	name:       "ANDROID",
+	version:    "20.10.38",
+	userAgent:  "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip",
+	headerName: "3",
+	osName:     "Android",
+	osVersion:  "11",
+	androidSDK: 30,
+}
+
 // tvDowngradedClient is yt-dlp's kids / unplayable fallback (TVHTML5 5.x).
 var tvDowngradedClient = innertubeClient{
 	name:       "TVHTML5",

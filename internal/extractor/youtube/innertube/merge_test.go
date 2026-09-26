@@ -25,9 +25,7 @@ func TestMergeStreaming_PrefersVisionOSAdaptive(t *testing.T) {
 	}
 
 	got := mergeStreaming(vr, vis)
-	require.Len(t, got.Formats, 1)
-	assert.Equal(t, 18, got.Formats[0].ItagNo)
-	assert.Equal(t, "https://vr.example/18", got.Formats[0].URL)
+	assert.Empty(t, got.Formats)
 
 	var itags []int
 	for _, f := range got.AdaptiveFormats {
@@ -52,6 +50,7 @@ func TestMergeStreaming_KeepsVRAdaptiveWhenVisionOSEmpty(t *testing.T) {
 	}
 
 	got := mergeStreaming(vr, vis)
+	assert.Empty(t, got.Formats)
 	var itags []int
 	for _, f := range got.AdaptiveFormats {
 		itags = append(itags, f.ItagNo)

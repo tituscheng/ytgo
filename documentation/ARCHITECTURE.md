@@ -154,8 +154,8 @@ The custom client was built because kkdai's WEB client requires JavaScript execu
   - Request building: JSON POST to `/youtubei/v1/player` or `/youtubei/v1/browse` with `X-Youtube-Client-Name`, `X-Youtube-Client-Version`, and `x-goog-visitor-id` headers.
 
 - **`player.go`** — Video metadata extraction.
-  - Parallel JS-less clients: `VISIONOS` (adaptive HTTPS, no GVS PO token) + `ANDROID_VR` (muxed itag 18). ANDROID_VR adaptive HTTPS is skipped when VISIONOS already supplied adaptive streams (yt-dlp #17348).
-  - Fallback: `WEB_EMBEDDED_PLAYER` on age-gate `LOGIN_REQUIRED`; `TVHTML5` downgraded on kids / unplayable.
+  - Parallel JS-less clients: `VISIONOS` (adaptive HTTPS, no GVS PO token) + `ANDROID_VR` adaptive URLs only when VISIONOS has none. ANDROID_VR progressive itags are dropped (HTTP 403 since 2026-08-17, yt-dlp #17456).
+  - Fallback: `WEB_EMBEDDED_PLAYER` on age-gate `LOGIN_REQUIRED`. Kids / unplayable responses try Android `20.10.38` (direct adaptive URLs), then `TVHTML5` downgraded.
   - Error on `ERROR` status or private videos.
 
 - **`playlist.go`** — Playlist metadata extraction.

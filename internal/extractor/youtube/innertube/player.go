@@ -9,8 +9,9 @@ import (
 
 // Player fetches video metadata from JS-less Innertube clients in parallel.
 // VISIONOS supplies adaptive HTTPS (no GVS PO token). ANDROID_VR supplies
-// muxed itag 18. Age-restricted videos fall back to WEB_EMBEDDED_PLAYER;
-// kids / unplayable videos try TVHTML5 downgraded.
+// adaptive URLs only when VISIONOS has none. Age-restricted videos fall back
+// to WEB_EMBEDDED_PLAYER. Kids / unplayable videos try ANDROID 20.10.38,
+// then TVHTML5 downgraded.
 func (c *Client) Player(ctx context.Context, videoID string) (*PlayerResponse, error) {
 	visitorID, err := c.getVisitorID(ctx)
 	if err != nil {
@@ -29,9 +30,11 @@ func (c *Client) Player(ctx context.Context, videoID string) (*PlayerResponse, e
 			return c.playerEmbedded(ctx, videoID)
 		}
 		if isUnplayable(vr) || isUnplayable(vis) {
-			tv, tvErr := c.playerNamed(ctx, videoID, visitorID, tvDowngradedClient)
-			if tvErr == nil && isPlayable(tv) {
-				return attachMerged(tv, nil, tv), nil
+			for _, cl := range []innertubeClient{androidClient, tvDowngradedClient} {
+				resp, err := c.playerNamed(ctx, videoID, visitorID, cl)
+				if err == nil && isPlayable(resp) {
+					return attachMerged(resp, nil, resp), nil
+				}
 			}
 		}
 		if vr == nil && vis == nil {

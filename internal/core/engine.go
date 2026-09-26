@@ -1379,11 +1379,10 @@ func isClearlyHigherQuality(primary, cand extractor.Format) bool {
 	return primary.Height > 0 && cand.Height > primary.Height
 }
 
-// muxedProgressiveFallback picks a single A+V progressive stream after
-// ANDROID_VR adaptive HTTPS itags (137+140, …) return 403. Extraction now
-// prefers VISIONOS adaptive streams so this is a last-resort safety net
-// (yt-dlp #17348 / #17261). Prefer 18; otherwise the best remaining muxed
-// progressive URL.
+// muxedProgressiveFallback picks a single A+V progressive stream after a
+// bv+ba pair dies on HTTP 403. YouTube's ANDROID_VR itag 18 is not in the
+// format list (those URLs 403). Prefer 18 when some other response still
+// supplied it; otherwise the best remaining muxed progressive URL.
 func muxedProgressiveFallback(formats []extractor.Format) *extractor.Format {
 	var eighteen *extractor.Format
 	var best *extractor.Format

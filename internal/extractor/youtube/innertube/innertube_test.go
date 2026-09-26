@@ -156,8 +156,7 @@ func TestPlayer_VisionOSAdaptivePreferred(t *testing.T) {
 
 	resp, err := client.Player(context.Background(), "dQw4w9WgXcQ")
 	require.NoError(t, err)
-	require.Len(t, resp.StreamingData.Formats, 1)
-	assert.Equal(t, 18, resp.StreamingData.Formats[0].ItagNo)
+	assert.Empty(t, resp.StreamingData.Formats)
 	var itags []int
 	for _, f := range resp.StreamingData.AdaptiveFormats {
 		itags = append(itags, f.ItagNo)
@@ -192,6 +191,47 @@ func TestPlayer_TVFallbackWhenBothUnplayable(t *testing.T) {
 	assert.Equal(t, 1, seen["VISIONOS"])
 	assert.Equal(t, 1, seen["TVHTML5"])
 	assert.Equal(t, "Test Video", resp.VideoDetails.Title)
+}
+
+func TestPlayer_AndroidFallbackWhenPrimaryUnplayable(t *testing.T) {
+	var mu sync.Mutex
+	seen := map[string]int{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req PlayerRequest
+		json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		seen[req.Context.Client.ClientName]++
+		mu.Unlock()
+
+		resp := buildPlayerResponse("UNPLAYABLE", "This video is not available")
+		if req.Context.Client.ClientName == "ANDROID" {
+			resp = buildPlayerResponse("OK", "")
+			resp["streamingData"] = map[string]any{
+				"adaptiveFormats": []map[string]any{
+					{"itag": 137, "url": "https://android.example/137", "mimeType": `video/mp4`},
+					{"itag": 140, "url": "https://android.example/140", "mimeType": `audio/mp4`},
+				},
+			}
+		}
+		body, _ := json.Marshal(resp)
+		w.Write(body)
+	}))
+	defer server.Close()
+
+	client := NewClient(10 * time.Second)
+	client.HTTPClient.Transport = &testTransport{server: server}
+
+	resp, err := client.Player(context.Background(), "XqZsoesa55w")
+	require.NoError(t, err)
+	assert.Equal(t, 1, seen["ANDROID_VR"])
+	assert.Equal(t, 1, seen["VISIONOS"])
+	assert.Equal(t, 1, seen["ANDROID"])
+	assert.Zero(t, seen["TVHTML5"])
+	var itags []int
+	for _, f := range resp.StreamingData.AdaptiveFormats {
+		itags = append(itags, f.ItagNo)
+	}
+	assert.ElementsMatch(t, []int{137, 140}, itags)
 }
 
 func TestPlayer_PrivateVideo(t *testing.T) {

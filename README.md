@@ -19,7 +19,7 @@ Designed as both a standalone CLI tool and a reusable Go library.
 | **JS engine** | None required | Required for sig deciphering |
 | **Python runtime** | None required | Required |
 
-ytgo uses a custom **YouTube Innertube client** that fetches `VISIONOS` and `ANDROID_VR` in parallel — direct stream URLs with no JavaScript, no signature deciphering, and no GVS PO token. `VISIONOS` supplies adaptive quality; `ANDROID_VR` keeps muxed itag 18 when adaptive HTTPS would 403. Downloads use **bounded 10 MB chunk segmentation** to bypass YouTube CDN throttling, achieving full bandwidth speeds (~20+ MB/s) even on formats that would otherwise drop to ~32 KB/s. `WEB_EMBEDDED_PLAYER` covers age-restricted videos; `TVHTML5` covers kids / unplayable responses.
+ytgo uses a custom **YouTube Innertube client** that fetches `VISIONOS` and `ANDROID_VR` in parallel — direct stream URLs with no JavaScript and no signature deciphering. `VISIONOS` supplies adaptive quality. `ANDROID_VR` adaptive URLs are kept only when `VISIONOS` returns none; muxed itag 18 is omitted because those URLs 403. Downloads use **bounded 10 MB chunk segmentation** to bypass YouTube CDN throttling, achieving full bandwidth speeds (~20+ MB/s) even on formats that would otherwise drop to ~32 KB/s. `WEB_EMBEDDED_PLAYER` covers age-restricted videos. Made-for-kids videos, which `VISIONOS` refuses, fall back to Android `20.10.38` direct URLs, then `TVHTML5`.
 
 If you need sponsorblock, 1000+ site extractors, or `--cookies-from-browser`, yt-dlp is still the tool for the job. ytgo is for when you want a fast, light, Go-native downloader for YouTube, Rumble, Dailymotion, and Cloudflare Stream.
 

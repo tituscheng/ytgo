@@ -1,11 +1,11 @@
 // Package innertube provides a minimal, zero-dependency client for YouTube's
 // private Innertube API. It fetches JS-less clients in parallel (VISIONOS for
-// adaptive HTTPS, ANDROID_VR for muxed itag 18) so downloads do not require
-// signature deciphering or a GVS PO token.
+// adaptive HTTPS, ANDROID_VR as a fallback when VISIONOS returns no direct
+// adaptive URLs) so downloads do not require signature deciphering.
 //
-// As of 2026-08 (yt-dlp #17348 / #17261), ANDROID_VR adaptive HTTPS itags
-// (137, 140, …) need a GVS PO token or they 403. Muxed itag 18 still works
-// without one. VISIONOS adaptive formats do not require a PO token today.
+// ANDROID_VR progressive itags (18, 22, 17) return HTTP 403 on the first byte
+// as of 2026-08-17 (yt-dlp #17456) and are not merged. VISIONOS adaptive
+// formats do not require a GVS PO token.
 package innertube
 
 // PlayerRequest is the JSON body sent to /youtubei/v1/player.

@@ -6,16 +6,16 @@ import (
 	"strings"
 )
 
-// mergeStreaming combines player streaming data the way yt-dlp nightly does,
-// with one extra step:
+// mergeStreaming combines player streaming data from the quality client
+// (VISIONOS / TV) and ANDROID_VR:
 //
-//  1. Prefer the quality client (VISIONOS / TV) — adaptive HTTPS works without
-//     a GVS PO token today.
-//  2. Always keep ANDROID_VR muxed progressive (itag 18/22/17).
+//  1. Keep every direct URL from the quality client.
+//  2. Drop ANDROID_VR progressive formats (itag 18/22/17). Since 2026-08-17
+//     those URLs return HTTP 403 on the first byte (yt-dlp #17456).
 //  3. Skip ANDROID_VR adaptive HTTPS/DASH when the quality client already
-//     supplied adaptive streams (those VR URLs 403 without a PO token).
+//     supplied adaptive streams.
 //  4. If the quality client is empty (SABR-only or failed), keep ANDROID_VR
-//     adaptive as a last resort — enforcement is still intermittent.
+//     adaptive URLs. Those still served past the first chunks on 2026-09-25.
 //
 // Same itag with different AudioTrack / xtags (YouTube auto-dubs) are distinct
 // streams. Deduping on itag alone keeps the first language — often a dub —
@@ -50,7 +50,6 @@ func mergeStreaming(vr, quality *StreamingData) StreamingData {
 
 	qualityHasAdaptive := len(out.AdaptiveFormats) > 0
 	if vr != nil {
-		add(vr.Formats, &out.Formats)
 		if !qualityHasAdaptive {
 			add(vr.AdaptiveFormats, &out.AdaptiveFormats)
 		}

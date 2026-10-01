@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/tituscheng/ytgo/internal/extractor"
+	"github.com/tituscheng/ytgo/internal/format"
 )
 
 func TestSuitable(t *testing.T) {
@@ -84,6 +85,35 @@ func TestParseFormats(t *testing.T) {
 	assert.Equal(t, "https://rumble.com/live-hls/test/playlist.m3u8", byID["hls-auto"].URL)
 }
 
+func TestParseFormatsTarHLS(t *testing.T) {
+	video := &embedResponse{
+		FPS: 25,
+		UA: map[string]json.RawMessage{
+			"tar":      json.RawMessage(`{"360":{"url":"https://cdn.example/360.tar?r_file=chunklist.m3u8&r_range=1-2","meta":{"h":360,"w":640,"bitrate":676,"size":100}},"720":{"url":"https://cdn.example/720.tar?r_file=chunklist.m3u8&r_range=3-4","meta":{"h":720,"w":1280,"bitrate":2140,"size":200}}}`),
+			"timeline": json.RawMessage(`{"180":{"url":"https://cdn.example/preview.mp4","meta":{"h":180}}}`),
+			"hls":      json.RawMessage(`{"auto":{"url":"https://rumble.com/hls-vod/token/playlist.m3u8"}}`),
+			"audio":    json.RawMessage(`{"192":{"url":"https://cdn.example/audio.aac","meta":{"bitrate":192,"size":50}}}`),
+		},
+	}
+
+	formats := parseFormats(video)
+	byID := indexFormats(formats)
+	require.Contains(t, byID, "hls-720p")
+	require.Contains(t, byID, "hls-360p")
+	assert.Equal(t, "https://cdn.example/720.tar?r_file=chunklist.m3u8&r_range=3-4", byID["hls-720p"].URL)
+	assert.True(t, byID["hls-720p"].HasVideo)
+	assert.True(t, byID["hls-720p"].HasAudio)
+	assert.Equal(t, "mp4", byID["hls-720p"].Ext)
+	assert.NotContains(t, byID, "hls-auto")
+	assert.NotContains(t, byID, "timeline-180p")
+	assert.NotContains(t, byID, "audio-192p")
+
+	selected, err := format.Select("bv*+ba/best", formats)
+	require.NoError(t, err)
+	require.Len(t, selected, 1)
+	assert.Equal(t, "hls-720p", selected[0].FormatID)
+}
+
 func indexFormats(formats []extractor.Format) map[string]extractor.Format {
 	out := make(map[string]extractor.Format, len(formats))
 	for _, f := range formats {
@@ -119,6 +149,29 @@ func TestExtractFromMockAPI(t *testing.T) {
 	formats := parseFormats(video)
 	require.Len(t, formats, 1)
 	assert.Equal(t, "mp4-480p", formats[0].FormatID)
+}
+
+func TestInlinePlayerJSON(t *testing.T) {
+	const html = `<script>m.f["v7dzznq"]={"title":"Hello } world","duration":12,"ua":{"mp4":{"480":{"url":"https://cdn.example/v.mp4","meta":{"h":480,"w":854}}}},"author":{"name":"Chan"},loaded:h()};if(!m.k){}</script>`
+
+	raw, err := inlinePlayerJSON([]byte(html), "v7dzznq")
+	require.NoError(t, err)
+
+	var video embedResponse
+	require.NoError(t, json.Unmarshal(raw, &video))
+	assert.Equal(t, "Hello } world", video.Title)
+	assert.Equal(t, 12, video.Duration)
+
+	formats := parseFormats(&video)
+	require.Len(t, formats, 1)
+	assert.Equal(t, "mp4-480p", formats[0].FormatID)
+	assert.Equal(t, "https://cdn.example/v.mp4", formats[0].URL)
+}
+
+func TestInlinePlayerJSONMissing(t *testing.T) {
+	_, err := inlinePlayerJSON([]byte(`m.f["other"]={}`), "v7dzznq")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "no player JSON")
 }
 
 func TestVideoIDFromPageHTML(t *testing.T) {

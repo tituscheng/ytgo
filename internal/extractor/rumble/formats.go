@@ -10,27 +10,91 @@ import (
 )
 
 func parseFormats(video *embedResponse) []extractor.Format {
-	var formats []extractor.Format
+	formats := parseFormatMap(video.UA, video.FPS)
+	if len(formats) == 0 {
+		formats = parseFormatMap(video.U, video.FPS)
+	}
+	return omitMuxedAudioDuplicate(dropBlockedHLSMaster(formats))
+}
 
-	for formatType, raw := range video.UA {
-		switch formatType {
-		case "tar", "timeline":
+// omitMuxedAudioDuplicate drops a standalone audio format when a muxed video
+// format is already present. The default bv*+ba selector would otherwise
+// download both and merge a second copy of the same audio.
+func omitMuxedAudioDuplicate(formats []extractor.Format) []extractor.Format {
+	hasMuxed := false
+	for _, f := range formats {
+		if f.HasVideo && f.HasAudio {
+			hasMuxed = true
+			break
+		}
+	}
+	if !hasMuxed {
+		return formats
+	}
+	kept := make([]extractor.Format, 0, len(formats))
+	for _, f := range formats {
+		if f.HasAudio && !f.HasVideo {
 			continue
 		}
-		formats = append(formats, parseFormatGroup(formatType, raw, video.FPS)...)
+		kept = append(kept, f)
 	}
+	return kept
+}
 
-	if len(formats) == 0 {
-		for formatType, raw := range video.U {
-			switch formatType {
-			case "tar", "timeline":
+func parseFormatMap(groups map[string]json.RawMessage, fps float64) []extractor.Format {
+	var formats []extractor.Format
+	for formatType, raw := range groups {
+		if formatType == "timeline" {
+			continue
+		}
+		// Rumble's "tar" entries are HLS media playlists addressed by a byte
+		// range inside a CDN tar (r_file=chunklist.m3u8). Plain tar archives
+		// are not playable. The rumble.com/hls-vod master is the same set of
+		// playlists behind Cloudflare, which returns HTTP 403 to this client.
+		parsedType := formatType
+		if formatType == "tar" {
+			parsedType = "hls"
+		}
+		for _, f := range parseFormatGroup(parsedType, raw, fps) {
+			if formatType == "tar" && !isHLSURL(f.URL) {
 				continue
 			}
-			formats = append(formats, parseFormatGroup(formatType, raw, video.FPS)...)
+			formats = append(formats, f)
 		}
 	}
-
 	return formats
+}
+
+func isHLSURL(raw string) bool {
+	lower := strings.ToLower(raw)
+	return strings.Contains(lower, ".m3u8") || strings.Contains(lower, "mpegurl")
+}
+
+func isRumbleHLSVOD(raw string) bool {
+	return strings.Contains(strings.ToLower(raw), "rumble.com/hls-vod/")
+}
+
+// dropBlockedHLSMaster removes the Cloudflare-protected hls-vod master when
+// the same renditions are already available as CDN playlists.
+func dropBlockedHLSMaster(formats []extractor.Format) []extractor.Format {
+	hasCDNPlaylist := false
+	for _, f := range formats {
+		if isHLSURL(f.URL) && !isRumbleHLSVOD(f.URL) {
+			hasCDNPlaylist = true
+			break
+		}
+	}
+	if !hasCDNPlaylist {
+		return formats
+	}
+	kept := make([]extractor.Format, 0, len(formats))
+	for _, f := range formats {
+		if isRumbleHLSVOD(f.URL) {
+			continue
+		}
+		kept = append(kept, f)
+	}
+	return kept
 }
 
 func parseFormatGroup(formatType string, raw json.RawMessage, fps float64) []extractor.Format {

@@ -42,7 +42,7 @@ func (e *Extractor) Extract(ctx context.Context, rawURL string) (*extractor.Vide
 		return nil, err
 	}
 
-	video, err := fetchEmbedJSON(ctx, e.client, e.apiBase, videoID)
+	video, err := fetchVideo(ctx, e.client, e.apiBase, videoID)
 	if err != nil {
 		return nil, err
 	}

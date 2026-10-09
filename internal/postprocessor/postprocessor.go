@@ -117,6 +117,24 @@ func ffmpegArgPath(p string) string {
 	return "./" + p
 }
 
+// subtitleCodec is the ffmpeg subtitle encoder for the output container.
+// MP4-family containers need mov_text. WebM needs webvtt. Other containers
+// keep srt, or webvtt when a sidecar is already vtt.
+func subtitleCodec(containerPath string, files []SubtitleFile) string {
+	switch strings.ToLower(strings.TrimPrefix(filepath.Ext(containerPath), ".")) {
+	case "mp4", "m4v", "mov", "m4a":
+		return "mov_text"
+	case "webm":
+		return "webvtt"
+	}
+	for _, f := range files {
+		if strings.EqualFold(filepath.Ext(f.Path), ".vtt") {
+			return "webvtt"
+		}
+	}
+	return "srt"
+}
+
 // isMP4Family reports whether the extension is an MP4/M4A/MOV container.
 func isMP4Family(ext string) bool {
 	switch strings.ToLower(strings.TrimPrefix(ext, ".")) {
@@ -303,12 +321,18 @@ func (c *Converter) ExtractAudio(ctx context.Context, input, audioFormat, qualit
 	return output, nil
 }
 
+// SubtitleFile is a subtitle sidecar to mux into the container.
+type SubtitleFile struct {
+	Path     string
+	Language string
+}
+
 // EmbedOptions controls what gets embedded.
 type EmbedOptions struct {
-	Metadata  bool
-	Thumbnail bool
-	Subtitles bool
-	Chapters  bool
+	Metadata      bool
+	Thumbnail     bool
+	SubtitleFiles []SubtitleFile
+	Chapters      bool
 }
 
 // Embedder embeds metadata, thumbnails, subtitles and chapters.
@@ -372,24 +396,63 @@ func (e *Embedder) Run(ctx context.Context, path string, info *extractor.VideoIn
 		}
 	}
 
+	// Input 0 is the media file. Later inputs consume the following indexes.
+	// -map_metadata must name the chapter file, which is not always input 1
+	// once a thumbnail is also attached.
+	nextInput := 1
+	explicitMaps := false
+
 	if opts.Thumbnail && len(info.Thumbnails) > 0 {
 		thumbPath, err := e.downloadThumbnail(ctx, info.Thumbnails)
 		if err == nil {
 			defer removeFile(thumbPath)
-			args = append(args, "-i", ffmpegArgPath(thumbPath), "-map", "0", "-map", "1", "-c", "copy", "-disposition:v:1", "attached_pic")
+			args = append(args, "-i", ffmpegArgPath(thumbPath))
+			explicitMaps = true
+			nextInput++
 		}
 	}
 
-	// Chapters via metadata file
 	if opts.Chapters && len(info.Chapters) > 0 {
 		metaFile, err := writeChaptersMetadata(info.Chapters)
 		if err == nil {
 			defer removeFile(metaFile)
-			args = append(args, "-i", ffmpegArgPath(metaFile), "-map_metadata", "1")
+			chapterInput := nextInput
+			args = append(args, "-i", ffmpegArgPath(metaFile), "-map_metadata", strconv.Itoa(chapterInput))
+			nextInput++
+		}
+	}
+
+	subs := make([]SubtitleFile, 0, len(opts.SubtitleFiles))
+	subInputs := make([]int, 0, len(opts.SubtitleFiles))
+	for _, sf := range opts.SubtitleFiles {
+		if sf.Path == "" {
+			continue
+		}
+		args = append(args, "-i", ffmpegArgPath(sf.Path))
+		subs = append(subs, sf)
+		subInputs = append(subInputs, nextInput)
+		nextInput++
+	}
+
+	// A thumbnail forces explicit maps. Map the media and the picture, then
+	// each subtitle. Do not map the chapter metadata file as a stream.
+	if explicitMaps {
+		args = append(args, "-map", "0", "-map", "1", "-disposition:v:1", "attached_pic")
+		for _, idx := range subInputs {
+			args = append(args, "-map", strconv.Itoa(idx))
 		}
 	}
 
 	args = append(args, "-c", "copy")
+	if len(subs) > 0 {
+		args = append(args, "-c:s", subtitleCodec(path, subs))
+		for i, sf := range subs {
+			if sf.Language == "" {
+				continue
+			}
+			args = append(args, fmt.Sprintf("-metadata:s:s:%d", i), "language="+sf.Language)
+		}
+	}
 	if isMP4Family(filepath.Ext(path)) {
 		args = append(args, "-movflags", "+faststart")
 	}

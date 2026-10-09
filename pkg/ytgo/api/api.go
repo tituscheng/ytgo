@@ -33,10 +33,7 @@ func Download(ctx context.Context, url string, opts DownloadOptions) error {
 	if err != nil {
 		return err
 	}
-	if report != nil && len(report.Failed) > 0 {
-		return fmt.Errorf("playlist: %d of %d items failed", len(report.Failed), report.Total)
-	}
-	return nil
+	return report.Err()
 }
 
 // ExtractOptions configures metadata extraction without downloading.

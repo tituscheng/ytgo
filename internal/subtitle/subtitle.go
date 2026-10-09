@@ -441,6 +441,12 @@ type WriteOptions struct {
 	OnError func(lang string, err error, retryable bool)
 }
 
+// WrittenTrack is one subtitle file produced by WriteSubs.
+type WrittenTrack struct {
+	Path     string
+	Language string
+}
+
 // ErrNoTrack indicates the requested language has no subtitle track available.
 // It is reported through opts.OnError for visibility but is deliberately kept
 // out of the error returned by WriteSubs: a missing language is an expected
@@ -452,7 +458,7 @@ var ErrNoTrack = errors.New("no track available")
 // (if set) and accumulated in the returned error. Languages with no available
 // track are reported via opts.OnError as [ErrNoTrack] but never contribute to
 // the returned error.
-func WriteSubs(ctx context.Context, info *ytgo.VideoInfo, opts WriteOptions) ([]string, error) {
+func WriteSubs(ctx context.Context, info *ytgo.VideoInfo, opts WriteOptions) ([]WrittenTrack, error) {
 	d := NewDownloader(opts.Client)
 	d.Logger = opts.Logger
 
@@ -461,7 +467,7 @@ func WriteSubs(ctx context.Context, info *ytgo.VideoInfo, opts WriteOptions) ([]
 		subFormat = "srt"
 	}
 
-	var written []string
+	var written []WrittenTrack
 	var errs []error
 
 	report := func(lang string, err error) {
@@ -489,7 +495,7 @@ func WriteSubs(ctx context.Context, info *ytgo.VideoInfo, opts WriteOptions) ([]
 			report(lang, err)
 			continue
 		}
-		written = append(written, path)
+		written = append(written, WrittenTrack{Path: path, Language: lang})
 		if d.Logger != nil {
 			d.Logger.LogAttrs(ctx, slog.LevelDebug, "subtitle written",
 				slog.String("lang", lang),

@@ -2,11 +2,14 @@ package postprocessor
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -394,6 +397,231 @@ func TestConverterAutoFastStart_MP3(t *testing.T) {
 
 	args := readArgs(t, argsFile)
 	assert.NotContains(t, args, "-movflags")
+}
+
+func TestSubtitleCodec(t *testing.T) {
+	srt := []SubtitleFile{{Path: "a.en.srt", Language: "en"}}
+	vtt := []SubtitleFile{{Path: "a.en.vtt", Language: "en"}}
+	tests := []struct {
+		container string
+		files     []SubtitleFile
+		want      string
+	}{
+		{"v.mp4", srt, "mov_text"},
+		{"v.m4v", srt, "mov_text"},
+		{"v.mov", srt, "mov_text"},
+		{"v.m4a", srt, "mov_text"},
+		{"v.webm", srt, "webvtt"},
+		{"v.mkv", srt, "srt"},
+		{"v.mkv", vtt, "webvtt"},
+		{"v.ogg", vtt, "webvtt"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.container+"/"+tt.want, func(t *testing.T) {
+			assert.Equal(t, tt.want, subtitleCodec(tt.container, tt.files))
+		})
+	}
+}
+
+func TestEmbedderMapsChaptersAndSubtitles(t *testing.T) {
+	videoBody := []byte("video")
+	subBody := []byte("1\n00:00:00,000 --> 00:00:01,000\nHi\n")
+	chapters := []extractor.Chapter{
+		{Title: "Intro", StartTime: 0},
+		{Title: "Next", StartTime: time.Second},
+	}
+
+	t.Run("thumbnail chapters and subtitle", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		ffmpeg, argsFile := recordFFmpeg(t, tmpDir)
+		thumb := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "image/jpeg")
+			_, _ = w.Write([]byte("jpeg"))
+		}))
+		t.Cleanup(thumb.Close)
+
+		video := filepath.Join(tmpDir, "input.mp4")
+		sub := filepath.Join(tmpDir, "input.en.srt")
+		require.NoError(t, os.WriteFile(video, videoBody, 0644))
+		require.NoError(t, os.WriteFile(sub, subBody, 0644))
+
+		e := NewEmbedder(ffmpeg)
+		info := &extractor.VideoInfo{
+			Title:      "Test",
+			Thumbnails: []extractor.Thumbnail{{URL: thumb.URL, Width: 10, Height: 10}},
+			Chapters:   chapters,
+		}
+		err := e.Run(context.Background(), video, info, EmbedOptions{
+			Thumbnail:     true,
+			Chapters:      true,
+			SubtitleFiles: []SubtitleFile{{Path: sub, Language: "en"}},
+		})
+		require.NoError(t, err)
+
+		args := readArgv(t, argsFile)
+		inputs := flagValues(args, "-i")
+		require.Len(t, inputs, 4)
+		assert.Equal(t, video, inputs[0])
+		assert.Contains(t, filepath.Base(inputs[1]), "thumb-")
+		assert.Contains(t, filepath.Base(inputs[2]), "chapters-")
+		assert.Equal(t, sub, inputs[3])
+		assert.Equal(t, "2", mustFlag(t, args, "-map_metadata"))
+		assert.Equal(t, []string{"0", "1", "3"}, flagValues(args, "-map"))
+		assert.Equal(t, "attached_pic", mustFlag(t, args, "-disposition:v:1"))
+		assert.Equal(t, "mov_text", mustFlag(t, args, "-c:s"))
+		assert.Equal(t, "language=en", mustFlag(t, args, "-metadata:s:s:0"))
+		assert.Less(t, indexOfArg(args, "-c"), indexOfArg(args, "-c:s"))
+		assert.Equal(t, 1, countArg(args, "-c"))
+	})
+
+	t.Run("thumbnail only", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		ffmpeg, argsFile := recordFFmpeg(t, tmpDir)
+		thumb := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "image/jpeg")
+			_, _ = w.Write([]byte("jpeg"))
+		}))
+		t.Cleanup(thumb.Close)
+
+		video := filepath.Join(tmpDir, "input.mp4")
+		require.NoError(t, os.WriteFile(video, videoBody, 0644))
+		e := NewEmbedder(ffmpeg)
+		info := &extractor.VideoInfo{
+			Thumbnails: []extractor.Thumbnail{{URL: thumb.URL, Width: 8, Height: 8}},
+		}
+		require.NoError(t, e.Run(context.Background(), video, info, EmbedOptions{Thumbnail: true}))
+
+		args := readArgv(t, argsFile)
+		assert.Equal(t, []string{"0", "1"}, flagValues(args, "-map"))
+		assert.Equal(t, "attached_pic", mustFlag(t, args, "-disposition:v:1"))
+		assert.Equal(t, 1, countArg(args, "-c"))
+		assert.NotContains(t, args, "-map_metadata")
+		assert.NotContains(t, args, "-c:s")
+	})
+
+	t.Run("chapters without thumbnail stay input 1", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		ffmpeg, argsFile := recordFFmpeg(t, tmpDir)
+		video := filepath.Join(tmpDir, "input.mp4")
+		require.NoError(t, os.WriteFile(video, videoBody, 0644))
+		e := NewEmbedder(ffmpeg)
+		info := &extractor.VideoInfo{Chapters: chapters}
+		require.NoError(t, e.Run(context.Background(), video, info, EmbedOptions{Chapters: true}))
+
+		args := readArgv(t, argsFile)
+		assert.Equal(t, "1", mustFlag(t, args, "-map_metadata"))
+		assert.Empty(t, flagValues(args, "-map"))
+	})
+
+	t.Run("failed thumbnail keeps chapter input", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		ffmpeg, argsFile := recordFFmpeg(t, tmpDir)
+		thumb := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "no", http.StatusNotFound)
+		}))
+		t.Cleanup(thumb.Close)
+
+		video := filepath.Join(tmpDir, "input.mp4")
+		require.NoError(t, os.WriteFile(video, videoBody, 0644))
+		e := NewEmbedder(ffmpeg)
+		info := &extractor.VideoInfo{
+			Thumbnails: []extractor.Thumbnail{{URL: thumb.URL, Width: 8, Height: 8}},
+			Chapters:   chapters,
+		}
+		require.NoError(t, e.Run(context.Background(), video, info, EmbedOptions{
+			Thumbnail: true,
+			Chapters:  true,
+		}))
+
+		args := readArgv(t, argsFile)
+		inputs := flagValues(args, "-i")
+		require.Len(t, inputs, 2)
+		assert.Equal(t, "1", mustFlag(t, args, "-map_metadata"))
+		assert.Empty(t, flagValues(args, "-map"))
+	})
+}
+
+func recordFFmpeg(t *testing.T, tmpDir string) (ffmpegPath, argsFile string) {
+	t.Helper()
+	ffmpegPath = filepath.Join(tmpDir, "ffmpeg")
+	argsFile = filepath.Join(tmpDir, "ffmpeg.args")
+	script := "#!/bin/sh\n" +
+		": > \"" + argsFile + "\"\n" +
+		"for arg in \"$@\"; do\n" +
+		"  printf '%s\\n' \"$arg\" >> \"" + argsFile + "\"\n" +
+		"done\n" +
+		"input=\"\"\n" +
+		"output=\"\"\n" +
+		"next=0\n" +
+		"for arg in \"$@\"; do\n" +
+		"    if [ \"$arg\" = \"-i\" ]; then\n" +
+		"        next=1\n" +
+		"        continue\n" +
+		"    fi\n" +
+		"    if [ \"$next\" = \"1\" ]; then\n" +
+		"        if [ -z \"$input\" ]; then\n" +
+		"            input=\"$arg\"\n" +
+		"        fi\n" +
+		"        next=0\n" +
+		"    fi\n" +
+		"    case \"$arg\" in\n" +
+		"        -*) ;;\n" +
+		"        *) output=\"$arg\" ;;\n" +
+		"    esac\n" +
+		"done\n" +
+		"if [ -n \"$input\" ] && [ -n \"$output\" ]; then\n" +
+		"    cp \"$input\" \"$output\"\n" +
+		"fi\n"
+	require.NoError(t, os.WriteFile(ffmpegPath, []byte(script), 0755))
+	return ffmpegPath, argsFile
+}
+
+func readArgv(t *testing.T, argsFile string) []string {
+	t.Helper()
+	data, err := os.ReadFile(argsFile)
+	require.NoError(t, err)
+	text := strings.TrimRight(string(data), "\n")
+	if text == "" {
+		return nil
+	}
+	return strings.Split(text, "\n")
+}
+
+func flagValues(args []string, flag string) []string {
+	var out []string
+	for i := 0; i < len(args)-1; i++ {
+		if args[i] == flag {
+			out = append(out, args[i+1])
+			i++
+		}
+	}
+	return out
+}
+
+func mustFlag(t *testing.T, args []string, flag string) string {
+	t.Helper()
+	vals := flagValues(args, flag)
+	require.NotEmpty(t, vals, flag)
+	return vals[0]
+}
+
+func indexOfArg(args []string, want string) int {
+	for i, arg := range args {
+		if arg == want {
+			return i
+		}
+	}
+	return -1
+}
+
+func countArg(args []string, want string) int {
+	n := 0
+	for _, arg := range args {
+		if arg == want {
+			n++
+		}
+	}
+	return n
 }
 
 func TestEmbedderAutoFastStart_MP4(t *testing.T) {

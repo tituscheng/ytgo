@@ -415,12 +415,38 @@ func (d *Downloader) get(ctx context.Context, client *http.Client, frag Fragment
 		return nil, err
 	}
 	defer resp.Body.Close()
-	ok := resp.StatusCode == http.StatusOK || (frag.Length > 0 && resp.StatusCode == http.StatusPartialContent)
-	if !ok {
+	ranged := frag.Length > 0
+	if ranged && resp.StatusCode == http.StatusOK {
+		return nil, fmt.Errorf("server ignored Range (HTTP 200 for bytes=%d-%d)", frag.Offset, frag.Offset+frag.Length-1)
+	}
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
 		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, truncate(string(body), 120))
 	}
-	return io.ReadAll(resp.Body)
+	if cr := resp.Header.Get("Content-Range"); cr != "" {
+		if start := contentRangeStart(cr); start >= 0 && start != frag.Offset {
+			return nil, fmt.Errorf("content-range start %d, want %d", start, frag.Offset)
+		}
+	}
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if ranged && int64(len(data)) != frag.Length {
+		return nil, fmt.Errorf("fragment length: got %d want %d bytes (bytes=%d-%d)", len(data), frag.Length, frag.Offset, frag.Offset+frag.Length-1)
+	}
+	return data, nil
+}
+
+// contentRangeStart returns the start byte of a Content-Range value
+// ("bytes START-END/TOTAL"), or -1 when the header has no start.
+func contentRangeStart(header string) int64 {
+	header = strings.TrimSpace(header)
+	var start int64
+	if _, err := fmt.Sscanf(header, "bytes %d-", &start); err != nil {
+		return -1
+	}
+	return start
 }
 
 func (d *Downloader) getWithRetry(ctx context.Context, client *http.Client, frag Fragment, retries int) ([]byte, error) {

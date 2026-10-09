@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -529,4 +530,74 @@ func TestSegmentProgressResumeSeedsCompletedBytes(t *testing.T) {
 	}
 	require.NoError(t, sd.DownloadToFile(context.Background(), srv.URL, dest))
 	assert.GreaterOrEqual(t, firstDown, int64(8), "resume should start at already-completed bytes")
+}
+
+func TestDownloadContinuesAfterCapped206(t *testing.T) {
+	const total = 200
+	const capN = 50
+	content := bytes.Repeat([]byte("abcdefghij"), total/10)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var start, end int
+		if _, err := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end); err != nil || start >= total {
+			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		if end >= total {
+			end = total - 1
+		}
+		if end-start+1 > capN {
+			end = start + capN - 1
+		}
+		body := content[start : end+1]
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, total))
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(body)))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(body)
+	}))
+	defer srv.Close()
+
+	var buf bytes.Buffer
+	d := New()
+	require.NoError(t, d.Download(context.Background(), srv.URL, &buf))
+	assert.Equal(t, content, buf.Bytes())
+}
+
+func TestDownloadRejectsMismatchedContentRangeStart(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Range", "bytes 0-49/200")
+		w.Header().Set("Content-Length", "50")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(bytes.Repeat([]byte("x"), 50))
+	}))
+	defer srv.Close()
+
+	var buf bytes.Buffer
+	d := New()
+	err := d.Download(context.Background(), srv.URL, &buf)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "content-range start")
+	assert.Equal(t, 50, buf.Len())
+	assert.Equal(t, int32(2), hits.Load())
+}
+
+func TestDownloadStopsWhenTotalUnknown(t *testing.T) {
+	var hits atomic.Int32
+	body := bytes.Repeat([]byte("z"), 50)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Range", "bytes 0-49/*")
+		w.Header().Set("Content-Length", "50")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(body)
+	}))
+	defer srv.Close()
+
+	var buf bytes.Buffer
+	d := New()
+	require.NoError(t, d.Download(context.Background(), srv.URL, &buf))
+	assert.Equal(t, body, buf.Bytes())
+	assert.Equal(t, int32(1), hits.Load())
 }

@@ -346,3 +346,150 @@ func TestValidateResume_Mismatch(t *testing.T) {
 	require.NoError(t, os.WriteFile(dest, []byte("a"), 0o644))
 	assert.False(t, validateResume(st, "http://pl", frags, dest))
 }
+
+func TestFragmentFingerprintIncludesByteRange(t *testing.T) {
+	base := []Fragment{{URL: "http://cdn/file", Offset: 0, Length: 100}}
+	same := []Fragment{{URL: "http://cdn/file", Offset: 0, Length: 100}}
+	diffOff := []Fragment{{URL: "http://cdn/file", Offset: 100, Length: 100}}
+	diffLen := []Fragment{{URL: "http://cdn/file", Offset: 0, Length: 50}}
+	assert.Equal(t, fragmentFingerprint(base), fragmentFingerprint(same))
+	assert.NotEqual(t, fragmentFingerprint(base), fragmentFingerprint(diffOff))
+	assert.NotEqual(t, fragmentFingerprint(base), fragmentFingerprint(diffLen))
+}
+
+func TestGetRejectsBadByteRange(t *testing.T) {
+	body := make([]byte, 104)
+	copy(body[:4], []byte("INIT"))
+	for i := 4; i < len(body); i++ {
+		body[i] = byte('0' + (i-4)%10)
+	}
+	media := Fragment{Offset: 4, Length: 100}
+
+	tests := []struct {
+		name    string
+		handler http.HandlerFunc
+		want    string
+	}{
+		{
+			name: "short body",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Range", "bytes 4-13/104")
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(body[4:14])
+			},
+			want: "fragment length",
+		},
+		{
+			name: "http 200",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(body)
+			},
+			want: "ignored Range",
+		},
+		{
+			name: "content-range start",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Range", "bytes 0-9/104")
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(body[:10])
+			},
+			want: "content-range start",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(tt.handler)
+			t.Cleanup(srv.Close)
+			frag := media
+			frag.URL = srv.URL
+			d := &Downloader{}
+			_, err := d.get(context.Background(), srv.Client(), frag)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.want)
+		})
+	}
+}
+
+func TestDownloadToFile_ByteRangeShortBody(t *testing.T) {
+	const playlist = `#EXTM3U
+#EXT-X-TARGETDURATION:1
+#EXT-X-MAP:URI="file.mp4",BYTERANGE="4@0"
+#EXT-X-BYTERANGE:100@4
+#EXTINF:1.0,
+file.mp4
+#EXT-X-ENDLIST
+`
+	body := make([]byte, 104)
+	copy(body[:4], []byte("INIT"))
+	for i := 4; i < len(body); i++ {
+		body[i] = byte('0' + (i-4)%10)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/pl.m3u8", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprint(w, playlist)
+	})
+	mux.HandleFunc("/file.mp4", func(w http.ResponseWriter, r *http.Request) {
+		var start, end int
+		_, _ = fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end)
+		if start == 0 && end == 3 {
+			w.Header().Set("Content-Range", "bytes 0-3/104")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(body[:4])
+			return
+		}
+		w.Header().Set("Content-Range", "bytes 4-13/104")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(body[4:14])
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	dest := filepath.Join(t.TempDir(), "out.mp4")
+	d := &Downloader{Client: srv.Client(), Workers: 1, Continue: false, MaxRetries: 1}
+	err := d.DownloadToFile(context.Background(), srv.URL+"/pl.m3u8", dest)
+	require.Error(t, err)
+	data, readErr := os.ReadFile(dest)
+	require.NoError(t, readErr)
+	assert.Equal(t, "INIT", string(data))
+}
+
+func TestDownloadToFile_ByteRangeComplete(t *testing.T) {
+	const playlist = `#EXTM3U
+#EXT-X-TARGETDURATION:1
+#EXT-X-MAP:URI="file.mp4",BYTERANGE="4@0"
+#EXT-X-BYTERANGE:100@4
+#EXTINF:1.0,
+file.mp4
+#EXT-X-ENDLIST
+`
+	body := make([]byte, 104)
+	copy(body[:4], []byte("INIT"))
+	for i := 4; i < len(body); i++ {
+		body[i] = byte('a' + (i % 26))
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/pl.m3u8", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprint(w, playlist)
+	})
+	mux.HandleFunc("/file.mp4", func(w http.ResponseWriter, r *http.Request) {
+		var start, end int
+		_, _ = fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end)
+		if end >= len(body) {
+			end = len(body) - 1
+		}
+		part := body[start : end+1]
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(body)))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(part)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	dest := filepath.Join(t.TempDir(), "out.mp4")
+	d := &Downloader{Client: srv.Client(), Workers: 1, Continue: false}
+	require.NoError(t, d.DownloadToFile(context.Background(), srv.URL+"/pl.m3u8", dest))
+	data, err := os.ReadFile(dest)
+	require.NoError(t, err)
+	assert.Equal(t, body, data)
+}

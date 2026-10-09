@@ -203,6 +203,10 @@ func run(cmd *cobra.Command, args []string) error {
 		}
 	}
 
+	if runErr == nil {
+		runErr = report.Err()
+	}
+
 	if cfg.Verbose && report != nil {
 		fmt.Fprintf(os.Stderr, "Playlist complete: %d total, %d succeeded, %d skipped, %d failed\n",
 			report.Total, report.Succeeded, report.Skipped, len(report.Failed))

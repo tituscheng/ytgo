@@ -143,10 +143,13 @@ func (d *Downloader) Download(ctx context.Context, url string, w io.Writer) erro
 		if d.Progress != nil {
 			d.Progress(offset, total)
 		}
-		if done || int64(len(data)) < chunkSize {
+		if done || (total > 0 && offset >= total) {
 			return nil
 		}
-		if total > 0 && offset >= total {
+		// A short chunk with an unknown length is the end of the body.
+		// A known length that is still ahead means the server capped this
+		// 206; keep requesting from the new offset until total is reached.
+		if total <= 0 && int64(len(data)) < chunkSize {
 			return nil
 		}
 	}
@@ -189,6 +192,9 @@ func (d *Downloader) fetchChunk(ctx context.Context, url string, offset, chunkSi
 		if n, err := strconv.ParseInt(cl, 10, 64); err == nil && n > 0 {
 			total = offset + n
 		}
+	}
+	if resp.StatusCode == http.StatusPartialContent && rangeStart >= 0 && rangeStart != offset {
+		return nil, total, false, fmt.Errorf("content-range start %d, want offset %d", rangeStart, offset)
 	}
 
 	body := io.Reader(resp.Body)

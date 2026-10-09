@@ -3,6 +3,7 @@ package ytgo
 
 import (
 	"encoding/json"
+	"fmt"
 	"strconv"
 	"time"
 )
@@ -172,6 +173,16 @@ type PlaylistReport struct {
 	Succeeded int
 	Failed    []DownloadFailure
 	Skipped   int
+}
+
+// Err is non-nil when the report records item failures.
+// Engine.Run itself returns nil for those failures so the playlist continues;
+// the CLI and api.Download use Err to exit non-zero.
+func (r *PlaylistReport) Err() error {
+	if r == nil || len(r.Failed) == 0 {
+		return nil
+	}
+	return fmt.Errorf("playlist: %d of %d items failed", len(r.Failed), r.Total)
 }
 
 // IsPlaylist returns true if the info represents a playlist.

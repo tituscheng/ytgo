@@ -53,3 +53,22 @@ func TestVideoInfoDurationJSONSeconds(t *testing.T) {
 		t.Fatalf("round-trip duration = %v", back.Duration)
 	}
 }
+
+func TestPlaylistReportErr(t *testing.T) {
+	if err := (*PlaylistReport)(nil).Err(); err != nil {
+		t.Fatalf("nil report: %v", err)
+	}
+	if err := (&PlaylistReport{Total: 3}).Err(); err != nil {
+		t.Fatalf("no failures: %v", err)
+	}
+	err := (&PlaylistReport{
+		Total:  3,
+		Failed: []DownloadFailure{{Error: "a"}, {Error: "b"}},
+	}).Err()
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if err.Error() != "playlist: 2 of 3 items failed" {
+		t.Fatalf("Err() = %q", err.Error())
+	}
+}

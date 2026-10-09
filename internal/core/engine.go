@@ -222,7 +222,8 @@ func (e *Engine) runVideo(ctx context.Context, info *extractor.VideoInfo, arch *
 		if err := e.writeSideFiles(ctx, info); err != nil {
 			return err
 		}
-		return e.writeSubtitles(ctx, info)
+		_, err := e.writeSubtitles(ctx, info)
+		return err
 	}
 
 	task, err := e.downloadVideo(ctx, info, arch)
@@ -575,6 +576,14 @@ func (e *Engine) postProcessVideo(ctx context.Context, task *videoTask, arch *ar
 		}
 	}
 
+	// Subtitles are written once, before embed, so --embed-subs can mux them
+	// without a second download. Simulate and skip-download write them above
+	// and never reach this path.
+	writtenSubs, err := e.writeSubtitles(ctx, info)
+	if err != nil {
+		return err
+	}
+
 	if e.Config.EmbedMetadata || e.Config.EmbedThumbnail || e.Config.EmbedSubs || e.Config.EmbedChapters {
 		// Share the engine's tuned transport for thumbnail downloads during embedding.
 		var embedClient *http.Client
@@ -585,11 +594,21 @@ func (e *Engine) postProcessVideo(ctx context.Context, task *videoTask, arch *ar
 		if tr != nil {
 			embedder.Progress = tr.stageCB(stageEmbed, ytgo.PhaseEmbed, info.Duration.Milliseconds())
 		}
+		var subFiles []postprocessor.SubtitleFile
+		if e.Config.EmbedSubs {
+			subFiles = make([]postprocessor.SubtitleFile, 0, len(writtenSubs))
+			for _, track := range writtenSubs {
+				subFiles = append(subFiles, postprocessor.SubtitleFile{
+					Path:     track.Path,
+					Language: track.Language,
+				})
+			}
+		}
 		if err := embedder.Run(ctx, finalPath, info, postprocessor.EmbedOptions{
-			Metadata:  e.Config.EmbedMetadata,
-			Thumbnail: e.Config.EmbedThumbnail,
-			Subtitles: e.Config.EmbedSubs,
-			Chapters:  e.Config.EmbedChapters,
+			Metadata:      e.Config.EmbedMetadata,
+			Thumbnail:     e.Config.EmbedThumbnail,
+			SubtitleFiles: subFiles,
+			Chapters:      e.Config.EmbedChapters,
 		}); err != nil {
 			e.reportFailure(ytgo.DownloadFailure{
 				VideoID:   info.ID,
@@ -600,6 +619,14 @@ func (e *Engine) postProcessVideo(ctx context.Context, task *videoTask, arch *ar
 			})
 			return fmt.Errorf("embed failed: %w", err)
 		}
+		// --embed-subs alone must not leave loose sidecars. Keep them when
+		// the user also asked to write subtitle files. A failed embed returns
+		// above, so those files stay.
+		if e.Config.EmbedSubs && !e.Config.WriteSubs && !e.Config.WriteAutoSubs {
+			for _, track := range writtenSubs {
+				e.cleanupFile(track.Path)
+			}
+		}
 		if tr != nil {
 			tr.completeStage(stageEmbed)
 		}
@@ -607,9 +634,6 @@ func (e *Engine) postProcessVideo(ctx context.Context, task *videoTask, arch *ar
 
 	// Write side files
 	if err := e.writeSideFiles(ctx, info); err != nil {
-		return err
-	}
-	if err := e.writeSubtitles(ctx, info); err != nil {
 		return err
 	}
 
@@ -1953,9 +1977,9 @@ func (e *Engine) makeEmbedder(info *extractor.VideoInfo, client *http.Client) *p
 	return emb
 }
 
-func (e *Engine) writeSubtitles(ctx context.Context, info *extractor.VideoInfo) error {
+func (e *Engine) writeSubtitles(ctx context.Context, info *extractor.VideoInfo) ([]subtitle.WrittenTrack, error) {
 	if !e.Config.WriteSubs && !e.Config.WriteAutoSubs && !e.Config.EmbedSubs {
-		return nil
+		return nil, nil
 	}
 	langs := e.Config.SubLangs
 	if len(langs) == 0 {
@@ -1965,7 +1989,7 @@ func (e *Engine) writeSubtitles(ctx context.Context, info *extractor.VideoInfo) 
 	baseName = strings.TrimSuffix(baseName, filepath.Ext(baseName))
 
 	client := &http.Client{Transport: e.Transport, Timeout: 30 * time.Second}
-	_, err := subtitle.WriteSubs(ctx, info, subtitle.WriteOptions{
+	return subtitle.WriteSubs(ctx, info, subtitle.WriteOptions{
 		Langs:     langs,
 		Format:    e.Config.SubFormat,
 		BasePath:  e.Config.Paths,
@@ -1991,7 +2015,6 @@ func (e *Engine) writeSubtitles(ctx context.Context, info *extractor.VideoInfo) 
 			})
 		},
 	})
-	return err
 }
 
 func (e *Engine) printFormats(info *extractor.VideoInfo) {

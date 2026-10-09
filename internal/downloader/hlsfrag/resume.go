@@ -2,6 +2,7 @@ package hlsfrag
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"os"
@@ -14,9 +15,9 @@ type ResumeState struct {
 	PlaylistURL   string `json:"playlist_url"`
 	FragmentCount int    `json:"fragment_count"`
 	// NextIndex is the first fragment index not yet fully written.
-	NextIndex    int    `json:"next_index"`
-	BytesWritten int64  `json:"bytes_written"`
-	// Fingerprint is a hash of all fragment URLs (detects playlist rotation).
+	NextIndex    int   `json:"next_index"`
+	BytesWritten int64 `json:"bytes_written"`
+	// Fingerprint is a hash of fragment URLs and their byte ranges.
 	Fingerprint string `json:"fingerprint"`
 }
 
@@ -26,11 +27,18 @@ func resumePath(dest string) string {
 	return dest + ".hlsfrags"
 }
 
+// fragmentFingerprint identifies a playlist's fragments. Offset and Length
+// are included so a byte-range playlist that keeps the same URLs still
+// mismatches a resume sidecar when the ranges change.
 func fragmentFingerprint(frags []Fragment) string {
 	h := sha256.New()
+	var buf [16]byte
 	for i := range frags {
 		_, _ = h.Write([]byte(frags[i].URL))
 		_, _ = h.Write([]byte{0})
+		binary.BigEndian.PutUint64(buf[0:8], uint64(frags[i].Offset))
+		binary.BigEndian.PutUint64(buf[8:16], uint64(frags[i].Length))
+		_, _ = h.Write(buf[:])
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }

@@ -31,10 +31,10 @@ func PlanSegments(totalSize int64, maxSegments int, minChunkSize int64, maxChunk
 		return nil
 	}
 	if minChunkSize <= 0 {
-		minChunkSize = 5 * 1024 * 1024 // 5 MB default
+		minChunkSize = defaultMinChunkSize
 	}
 	if maxChunkSize <= 0 {
-		maxChunkSize = 10*1024*1024 - 1 // ~10 MB default
+		maxChunkSize = defaultChunkSize
 	}
 
 	// Determine segment count from min chunk size

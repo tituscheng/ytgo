@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"golang.org/x/sync/errgroup"
 
@@ -30,6 +31,31 @@ type SegmentDownloader struct {
 	Continue     bool              // default true; mirrors --no-continue
 	Limiter      *limiter.GlobalLimiter
 	totalSize    int64 // discovered file size (used for progress)
+
+	// hosts is the stream URL followed by its backup-host URLs (see
+	// fallbackURLs). host indexes the one segments currently use; a segment
+	// that keeps failing moves every later segment to the next host.
+	hosts []string
+	host  atomic.Int32
+}
+
+// currentURL returns the host segments should use now, and its index.
+func (sd *SegmentDownloader) currentURL(url string) (string, int32) {
+	if len(sd.hosts) == 0 {
+		return url, 0
+	}
+	i := sd.host.Load()
+	return sd.hosts[i], i
+}
+
+// switchHost moves to the host after from, unless another segment already
+// moved on. It reports whether there is more than one host to use.
+func (sd *SegmentDownloader) switchHost(from int32) bool {
+	if len(sd.hosts) < 2 {
+		return false
+	}
+	sd.host.CompareAndSwap(from, (from+1)%int32(len(sd.hosts)))
+	return true
 }
 
 // NewSegmentDownloader creates a SegmentDownloader with sensible defaults.
@@ -37,7 +63,7 @@ func NewSegmentDownloader(client *http.Client) *SegmentDownloader {
 	return &SegmentDownloader{
 		Client:       client,
 		Workers:      4,
-		ChunkSize:    5 * 1024 * 1024,
+		ChunkSize:    defaultMinChunkSize,
 		MaxChunkSize: defaultChunkSize,
 		Continue:     true,
 	}
@@ -53,8 +79,20 @@ func (sd *SegmentDownloader) DownloadToFile(ctx context.Context, url, destPath s
 		_ = os.Remove(destPath)
 		_ = os.Remove(resumePath(destPath))
 	}
-	// Probe server capabilities
-	totalSize, supportsRange, err := sd.probe(ctx, url)
+	sd.hosts = append([]string{url}, backupURLs(url)...)
+	sd.host.Store(0)
+
+	// Probe server capabilities, on a backup host if the primary refuses.
+	var totalSize int64
+	var supportsRange bool
+	var err error
+	for i := range sd.hosts {
+		totalSize, supportsRange, err = sd.probe(ctx, sd.hosts[i])
+		if err == nil || ctx.Err() != nil {
+			sd.host.Store(int32(i))
+			break
+		}
+	}
 	sd.totalSize = totalSize
 	if err != nil || !supportsRange || totalSize <= 0 {
 		return sd.fallback(ctx, url, destPath)
@@ -261,33 +299,86 @@ func (sd *SegmentDownloader) probe(ctx context.Context, url string) (int64, bool
 // used to return success while leaving zeros from preallocate in the hole.
 // That produced valid-looking files that later failed FFmpeg merge with
 // "moov atom not found".
+//
+// When a response ends early, the bytes already written are kept and the next
+// request asks only for the remainder of the segment. Some YouTube CDN nodes
+// cut every response off at ~4 MiB; restarting the whole segment would fail
+// the same way forever. Attempts that make progress do not use up the retry
+// budget; only consecutive attempts that add no bytes do.
+//
+// A googlevideo edge can refuse part of a file every time (HTTP 503, or a body
+// cut off at the same byte) while its backup edge serves it, so each attempt
+// that adds no bytes also moves on to the next host.
 func (sd *SegmentDownloader) fetchSegment(ctx context.Context, url string, seg ByteRange, fd *os.File, downloaded *atomic.Int64) error {
-	return retryDownload(ctx, func() error {
-		return sd.fetchSegmentOnce(ctx, url, seg, fd, downloaded)
-	})
+	var done int64
+	failures := 0
+	maxFailures := httpRetryAttempts * max(1, len(sd.hosts))
+	for {
+		rest := ByteRange{Index: seg.Index, StartByte: seg.StartByte + done, EndByte: seg.EndByte}
+		hostURL, hostIdx := sd.currentURL(url)
+		got, err := sd.fetchSegmentOnce(ctx, hostURL, rest, fd, downloaded)
+		done += got
+		if err == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			downloaded.Add(-done)
+			return ctx.Err()
+		}
+		if got > 0 {
+			failures = 0
+		} else {
+			failures++
+		}
+		if failures >= maxFailures || !isRetryableDownload(err) {
+			// The segment is not recorded as complete, so a resume refetches
+			// it from its start: drop its bytes from the progress count.
+			downloaded.Add(-done)
+			return err
+		}
+		if got == 0 && sd.switchHost(hostIdx) {
+			// Try the next host straight away; back off only once every
+			// host has failed this range.
+			if failures%len(sd.hosts) != 0 {
+				continue
+			}
+		}
+		if failures > 0 {
+			delay := time.Duration((failures+len(sd.hosts)-1)/max(1, len(sd.hosts))) * 400 * time.Millisecond
+			select {
+			case <-ctx.Done():
+				downloaded.Add(-done)
+				return ctx.Err()
+			case <-time.After(delay):
+			}
+		}
+	}
 }
 
-func (sd *SegmentDownloader) fetchSegmentOnce(ctx context.Context, url string, seg ByteRange, fd *os.File, downloaded *atomic.Int64) error {
+// fetchSegmentOnce makes one Range request for seg and writes what arrives.
+// It returns the bytes written even on error, so the caller can continue
+// from there.
+func (sd *SegmentDownloader) fetchSegmentOnce(ctx context.Context, url string, seg ByteRange, fd *os.File, downloaded *atomic.Int64) (int64, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	req.Header.Set("Range", seg.String())
 
 	resp, err := sd.Client.Do(req)
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
 		resp.Body.Close()
-		return &StatusError{StatusCode: resp.StatusCode, URL: url}
+		return 0, &StatusError{StatusCode: resp.StatusCode, URL: url}
 	}
 	// 200 OK means the server ignored Range and sent the whole resource.
 	// Only safe when this segment is the entire file from offset 0.
 	if resp.StatusCode == http.StatusOK && (seg.StartByte != 0 || seg.Size() != sd.totalSize) {
 		resp.Body.Close()
-		return fmt.Errorf("segment %d: server ignored Range (HTTP 200 for %s)", seg.Index, seg.String())
+		return 0, fmt.Errorf("segment %d: server ignored Range (HTTP 200 for %s)", seg.Index, seg.String())
 	}
 
 	// Apply global rate limit (if configured) to the response body.
@@ -320,8 +411,7 @@ func (sd *SegmentDownloader) fetchSegmentOnce(ctx context.Context, url string, s
 			}
 			if n > 0 {
 				if _, werr := fd.WriteAt(buf[:n], offset); werr != nil {
-					downloaded.Add(-got)
-					return fmt.Errorf("writeat %d: %w", offset, werr)
+					return got, fmt.Errorf("writeat %d: %w", offset, werr)
 				}
 				offset += int64(n)
 				got += int64(n)
@@ -338,15 +428,13 @@ func (sd *SegmentDownloader) fetchSegmentOnce(ctx context.Context, url string, s
 			break
 		}
 		if err != nil {
-			downloaded.Add(-got)
-			return fmt.Errorf("read: %w", err)
+			return got, fmt.Errorf("read: %w", err)
 		}
 	}
 	if got != want {
-		downloaded.Add(-got)
-		return fmt.Errorf("segment %d short read: got %d want %d bytes (%s)", seg.Index, got, want, seg.String())
+		return got, fmt.Errorf("segment %d short read: got %d want %d bytes (%s)", seg.Index, got, want, seg.String())
 	}
-	return nil
+	return got, nil
 }
 
 // fallback delegates to the standard single-stream downloader using bounded

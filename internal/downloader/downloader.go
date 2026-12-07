@@ -24,6 +24,10 @@ import (
 // speed. We use 10 MB - 1 byte to stay safely under the threshold.
 const defaultChunkSize = 10*1024*1024 - 1
 
+// defaultMinChunkSize is the smallest segment the planner makes when it
+// spreads a file over several workers.
+const defaultMinChunkSize = 5 * 1024 * 1024
+
 // Sentinel errors for HTTP status classification.
 var (
 	ErrForbidden   = errors.New("access forbidden")
@@ -267,6 +271,10 @@ func isRetryableDownload(err error) bool {
 		return true
 	}
 	if isTransientStreamError(err) {
+		return true
+	}
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		// The CDN closed the connection mid-body; the next request resumes.
 		return true
 	}
 	return strings.Contains(err.Error(), "short read")

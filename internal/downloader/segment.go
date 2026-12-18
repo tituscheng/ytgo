@@ -2,6 +2,7 @@ package downloader
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -268,27 +269,50 @@ func (sd *SegmentDownloader) DownloadToFile(ctx context.Context, url, destPath s
 	return nil
 }
 
-// probe performs a HEAD request to discover Content-Length and Accept-Ranges.
+// probe discovers the file size and whether the server accepts Range.
+// googlevideo answers HEAD with 403 while a one-byte GET still returns 206,
+// so a refused HEAD is retried as GET bytes=0-0.
 func (sd *SegmentDownloader) probe(ctx context.Context, url string) (int64, bool, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodHead, url, nil)
+	size, supports, err := sd.probeOnce(ctx, http.MethodHead, url, "")
+	if err == nil || ctx.Err() != nil {
+		return size, supports, err
+	}
+	var status *StatusError
+	if errors.As(err, &status) && (status.StatusCode == http.StatusForbidden || status.StatusCode == http.StatusMethodNotAllowed) {
+		return sd.probeOnce(ctx, http.MethodGet, url, "bytes=0-0")
+	}
+	return 0, false, err
+}
+
+func (sd *SegmentDownloader) probeOnce(ctx context.Context, method, url, rng string) (int64, bool, error) {
+	req, err := http.NewRequestWithContext(ctx, method, url, nil)
 	if err != nil {
 		return 0, false, err
+	}
+	if rng != "" {
+		req.Header.Set("Range", rng)
 	}
 	resp, err := sd.Client.Do(req)
 	if err != nil {
 		return 0, false, err
 	}
 	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
 
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 		return 0, false, &StatusError{StatusCode: resp.StatusCode, URL: url}
 	}
 
 	var size int64
-	if cl := resp.Header.Get("Content-Length"); cl != "" {
-		fmt.Sscanf(cl, "%d", &size)
+	if cr := resp.Header.Get("Content-Range"); cr != "" {
+		_, _, size = parseContentRange(cr)
 	}
-	supports := resp.Header.Get("Accept-Ranges") == "bytes"
+	if size <= 0 {
+		if cl := resp.Header.Get("Content-Length"); cl != "" {
+			fmt.Sscanf(cl, "%d", &size)
+		}
+	}
+	supports := resp.StatusCode == http.StatusPartialContent || resp.Header.Get("Accept-Ranges") == "bytes"
 	return size, supports, nil
 }
 
@@ -324,6 +348,17 @@ func (sd *SegmentDownloader) fetchSegment(ctx context.Context, url string, seg B
 		if ctx.Err() != nil {
 			downloaded.Add(-done)
 			return ctx.Err()
+		}
+		// A googlevideo edge can answer 403 for a range its backup still
+		// serves. One pass over the hosts is enough; an expired URL 403s
+		// everywhere and must surface so the caller can re-extract.
+		if got == 0 && errors.Is(err, ErrForbidden) && sd.switchHost(hostIdx) {
+			failures++
+			if failures >= len(sd.hosts) {
+				downloaded.Add(-done)
+				return err
+			}
+			continue
 		}
 		if got > 0 {
 			failures = 0

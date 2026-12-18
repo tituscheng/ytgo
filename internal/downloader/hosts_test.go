@@ -105,6 +105,63 @@ func TestSegmentSwitchesToBackupHost(t *testing.T) {
 	}
 }
 
+// googlevideo answers HEAD with 403 and refuses a large Range on one edge
+// while the backup edge serves it. The download must follow that edge.
+func TestSegment403SwitchesToBackupHost(t *testing.T) {
+	const size = 11 * 1024 * 1024
+	content := make([]byte, size)
+	for i := range content {
+		content[i] = byte(i%250) + 1
+	}
+
+	serve := func(refuseLarge bool) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodHead {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			var start, end int
+			if _, err := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end); err != nil || start < 0 || end < start || start >= size {
+				w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+				return
+			}
+			if end >= size {
+				end = size - 1
+			}
+			if refuseLarge && end-start+1 > 1 {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			body := content[start : end+1]
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, size))
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(body)))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(body)
+		}
+	}
+
+	primary := httptest.NewServer(serve(true))
+	t.Cleanup(primary.Close)
+	backup := httptest.NewServer(serve(false))
+	t.Cleanup(backup.Close)
+
+	orig := backupURLs
+	backupURLs = func(string) []string { return []string{backup.URL} }
+	t.Cleanup(func() { backupURLs = orig })
+
+	for _, workers := range []int{1, 3} {
+		t.Run(fmt.Sprintf("workers=%d", workers), func(t *testing.T) {
+			dest := filepath.Join(t.TempDir(), "out.bin.part")
+			sd := NewSegmentDownloader(primary.Client())
+			sd.Workers = workers
+			require.NoError(t, sd.DownloadToFile(context.Background(), primary.URL, dest))
+			got, err := os.ReadFile(dest)
+			require.NoError(t, err)
+			require.Equal(t, content, got)
+		})
+	}
+}
+
 // Without a backup host, a block the server always refuses still fails the
 // download (no endless retry loop).
 func TestSegmentPersistent503Fails(t *testing.T) {
